@@ -3,8 +3,8 @@
 # (freeze: auto), so Quarto only renders the cached results. Render locally
 # and commit _freeze/ whenever a chapter changes.
 #
-# Until the book has its daverosenman.com subdomain there is no CNAME file,
-# so GitHub Pages serves it at the repository's default github.io address.
+# The CNAME file (a project resource in _quarto.yml) keeps the custom domain,
+# advancedrforphysics.daverosenman.com, on every publish.
 on:
   push:
     branches: [main]

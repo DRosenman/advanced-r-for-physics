@@ -2,16 +2,14 @@ project:
   type: book
   output-dir: _book
   resources:
+    - CNAME           # tells GitHub Pages the custom domain on every publish
     - data/*.csv.gz   # the book's data sets, downloadable from the site
-    # When the book gets its daverosenman.com subdomain, add a CNAME file to
-    # the project root and list it here, so GitHub Pages keeps the domain.
 
 book:
   title: "Advanced R for Physics"
   subtitle: "Tidy Data, Compression, and Tools That Last"
   author: "Dave Rosenman"
-  # TODO: set once the subdomain is chosen, e.g.
-  # site-url: https://<subdomain>.daverosenman.com
+  site-url: https://advancedrforphysics.daverosenman.com
   repo-url: https://github.com/DRosenman/advanced-r-for-physics
   repo-actions: [edit, issue]
   search: true

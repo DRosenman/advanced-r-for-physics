@@ -23,18 +23,14 @@ for undergraduates; and this book, which picks up where *R for Physics* stops.
 
 ## Where to read it
 
-The GitHub Actions workflow in `.github/workflows/publish.yml` publishes the
-book to GitHub Pages on every push to `main`. Before the first push, create an
-empty `gh-pages` branch (Quarto's publish action needs it to exist) and set
-the repository's Pages source to that branch. For now the book is served from
-the repository's default github.io address. It will move to its own subdomain of
-daverosenman.com later; when it does:
+The book lives at <https://advancedrforphysics.daverosenman.com>.
 
-1. add a `CNAME` file containing the domain to the project root;
-2. list `CNAME` under `project: resources` in `_quarto.yml`;
-3. set `book: site-url` in `_quarto.yml`;
-4. point the domain's DNS at GitHub Pages and set the custom domain in the
-   repository's Pages settings.
+The GitHub Actions workflow in `.github/workflows/publish.yml` publishes the
+book to GitHub Pages (the `gh-pages` branch) on every push to `main`. The
+`CNAME` file in the project root, listed under `project: resources` in
+`_quarto.yml`, carries the custom domain into every publish, and a Cloudflare
+DNS record points `advancedrforphysics.daverosenman.com` at
+`drosenman.github.io`.
 
 ## Building
 
