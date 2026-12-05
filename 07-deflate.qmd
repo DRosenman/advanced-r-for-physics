@@ -1,0 +1,132 @@
+# DEFLATE: gzip and zlib {#sec-deflate}
+
+```{r}
+#| include: false
+source("_common.R")
+```
+
+## Introduction
+
+If you have ever downloaded a file, you have used DEFLATE. Phil Katz designed it for his PKZIP archiver; it first appeared in a test release in 1991 and became the standard method of the zip format when PKZIP 2.04 shipped at the start of 1993. Jean-loup Gailly and Mark Adler built the free gzip program on it, first released on 31 October 1992, and then the zlib library, released in 1995, which put DEFLATE inside other programs. In 1996 Peter Deutsch wrote down all three formats, byte by byte, in three RFCs, the documents in which the Internet's formats are specified: DEFLATE itself [@rfc1951], the gzip file format [@rfc1952] and the zlib stream format [@rfc1950].
+
+Then nothing changed, and that is the point. A gzip file written in 1993 decompresses today with any gzip tool on any computer, and one written today will decompress in fifty years, because the format is simple, free, documented to the last bit and implemented thousands of times over. DEFLATE is inside zip archives, PNG images, PDF files, compressed web pages, R's package tarballs and R's own `.rds` files (@sec-r-formats). Physics formats use it too: ROOT, the particle physicist's data framework, offers zlib alongside LZMA, LZ4 and Zstandard, HDF5 has a deflate filter, and the FITS standard allows gzip compression of image tiles [@fits2018]. If you need a compressor whose output will certainly be readable by someone else, in any language, in any decade, this is it.
+
+### Prerequisites
+
+```{r}
+library(tidyverse)
+```
+
+## How DEFLATE works
+
+DEFLATE is the two previous chapters put together. First, an LZ77 search (@sec-lz) turns the input into a stream of literal bytes and back-references. The window reaches 32 kilobytes back, and a match can be 3 to 258 bytes long [@rfc1951]. Then Huffman coding (@sec-huffman) compresses that stream, using two codes: one for literal bytes and match lengths together, and one for match distances.
+
+The stream is cut into blocks, and each block can be stored in one of three ways: uncompressed, which avoids expanding data that will not compress; with a fixed Huffman code written into the standard, which saves sending a table for short blocks; or with a dynamic Huffman code built for that block, whose table is sent first in compact form as a list of code lengths. The compressor chooses for each block. The decompressor just follows instructions.
+
+That split, a decompressor that is fully specified and a compressor that is free to search as cleverly as it likes, is why DEFLATE has lasted. Compressors have improved for thirty years while every decompressor ever written still reads their output. The `level` setting, from 1 to 9, controls how hard the compressor searches for matches; it never affects whether the output can be read.
+
+## A gzip file, byte by byte
+
+A gzip file wraps a DEFLATE stream in a ten-byte header and an eight-byte trailer, all laid out in RFC 1952. Because the format is documented to the byte, base R's `readBin()`, which reads raw bytes from a file, is all you need to inspect one. Here are the first ten bytes of the dimuon file:
+
+```{r}
+header <- readBin("data/dimuon.csv.gz", what = "raw", n = 10)
+header
+```
+
+```{r}
+#| echo: false
+tribble(
+  ~bytes, ~value, ~meaning,
+  "1-2", paste(header[1:2], collapse = " "), "Magic number: this is a gzip file",
+  "3", as.character(header[3]), "Compression method 8: DEFLATE",
+  "4", as.character(header[4]), "Flags: optional fields present (0 means none)",
+  "5-8", paste(header[5:8], collapse = " "), "Modification time, seconds since 1970 (0 means not recorded)",
+  "9", as.character(header[9]), "Extra flags: hints about the compression level",
+  "10", as.character(header[10]), "Operating system that wrote the file"
+) |>
+  knitr::kable(col.names = c("Bytes", "Value (hex)", "Meaning"))
+```
+
+The magic number `1f 8b` is how every gzip tool recognizes a gzip file, and it is how readr knew to decompress this one. Byte 3 says the data are DEFLATE, the only method gzip has ever used.
+
+The trailer holds a CRC-32 checksum of the original data, which lets a decompressor detect corruption, and the original length, modulo 2<sup>32</sup>, as a four-byte little-endian integer. Read the length and compare it with the size of the decompressed data:
+
+```{r}
+gz_bytes <- readBin("data/dimuon.csv.gz", what = "raw", n = file.size("data/dimuon.csv.gz"))
+
+trailer <- tail(gz_bytes, 8)
+readBin(trailer[5:8], what = "integer", size = 4, endian = "little")
+
+csv_bytes <- memDecompress(gz_bytes, type = "gzip")
+length(csv_bytes)
+```
+
+They agree. Nothing about this file depends on R, on readr or on any particular gzip program. The specification is the contract.
+
+## Compression levels
+
+The dimuon CSV holds `r format(length(csv_bytes), big.mark = ",")` bytes of text. To see what the compression levels trade, write it at each level through a `gzfile()` connection, whose `compression` argument sets the level, and record the size and the time:
+
+```{r}
+csv_lines <- readLines("data/dimuon.csv.gz")    # readLines() decompresses too
+
+write_gzip <- function(level) {
+  path <- tempfile(fileext = ".csv.gz")
+  seconds <- system.time({
+    con <- gzfile(path, open = "w", compression = level)
+    writeLines(csv_lines, con)
+    close(con)
+  })[["elapsed"]]
+  tibble(level = level, megabytes = file.size(path) / 1e6, seconds = seconds)
+}
+
+gzip_levels <- map(1:9, write_gzip) |>
+  list_rbind() |>
+  mutate(ratio = length(csv_bytes) / 1e6 / megabytes)
+
+gzip_levels
+```
+
+```{r}
+#| label: fig-gzip-levels
+#| fig-cap: "gzip's levels trade time for size. Beyond the default, level 6, the extra time buys very little."
+#| fig-alt: "A scatter plot of compressed size against compression time for gzip levels 1 to 9, each point labelled with its level. Size falls steadily from level 1 to level 6, then flattens while the time keeps growing."
+ggplot(gzip_levels, aes(x = seconds, y = megabytes, label = level)) +
+  geom_line(colour = "grey70") +
+  geom_point(size = 2) +
+  geom_text(nudge_y = 0.02, size = 3.5) +
+  labs(x = "Time to compress (s)", y = "Compressed size (MB)")
+```
+
+Your timings will differ, but the shape will not. The levels up to the default, 6, each buy a little more compression for a little more time; the levels after it cost far more time for a sliver of size. That is why the default sits at the bend. Decompression speed hardly depends on the level at all, because decompressing a DEFLATE stream is the same work however hard the compressor searched.
+
+## gzip in everyday R
+
+You rarely need to think about any of this, because gzip is built into R at every level.
+
+-   readr reads and writes it by file extension. `read_csv("x.csv.gz")` decompresses as it reads, and `write_csv(df, "x.csv.gz")` compresses as it writes. The same goes for `read_tsv()`, `read_lines()` and their relatives.
+-   Base R's connections handle it. `file()`, which `readLines()` and `read.csv()` use underneath, recognizes a gzip file from its magic number and decompresses it; `gzfile()` writes one, with a choice of level.
+-   `memCompress(x, "gzip")` and `memDecompress()` work on raw vectors in memory. `memCompress()` writes the zlib format of RFC 1950 rather than the gzip file format; the two wrap the same DEFLATE stream in different headers. The first two bytes of zlib's header, typically `78 9c` at the default level, are as recognizable as gzip's `1f 8b`:
+
+```{r}
+memCompress(charToRaw("muon muon muon muon"), type = "gzip")[1:2]
+```
+
+-   `saveRDS()` compresses R objects with gzip unless you ask for something else (@sec-r-formats), and Parquet files can use it for each column (@sec-parquet).
+
+## When to choose gzip
+
+gzip is the conservative choice, in the best sense: whatever else changes, someone will be able to read it. Choose it for files you share, files you archive and files that must open in tools you do not control. It is not the best at anything else. LZ4 and Zstandard compress and decompress several times faster (@sec-modern), and bzip2, xz and Zstandard at high levels make smaller files (@sec-bzip2, @sec-xz). Its 32-kilobyte window also means it cannot see repetition on longer scales: a detector configuration that recurs every megabyte looks new to it every time. When you need speed or size, use a newer codec; when you need certainty, use gzip.
+
+## Summary
+
+DEFLATE is LZ77 with a 32-kilobyte window followed by Huffman coding, wrapped as gzip files or zlib streams, and it has not changed since it was written down in 1996. You read a gzip header and trailer with nothing but `readBin()`, recovered the original file size from the trailer, and measured how the compression levels trade time for size. In R, gzip is everywhere: readr and base connections read and write it by extension, `memCompress()` uses it in memory, and `saveRDS()` and Parquet can use it on disk.
+
+## Exercises
+
+1.  Write a small data frame with `write_csv()` to a `.csv.gz` file and decode its header as above. What does the operating-system byte say? Look up its meaning in RFC 1952.
+2.  Repeat the compression-level comparison for the magnetometer CSV. Is the default level a good choice for it too?
+3.  Write the dimuon data both uncompressed and gzipped, and time `read_csv()` on each with `system.time()`. Which is faster to read on your computer? Why might the compressed file be the faster one on a slow disk or a network drive?
+4.  Compress a raw vector of a million identical bytes, `as.raw(rep(0, 1e6))`, with `memCompress()`. What compression ratio do you get? DEFLATE cannot do much better than about 1000:1 on any input; use the 258-byte maximum match length to explain why.
+5.  The gzip trailer stores the original length modulo 2<sup>32</sup>. What would it hold for a 5-gigabyte file, and why does that make it unreliable for measuring the size of big files?

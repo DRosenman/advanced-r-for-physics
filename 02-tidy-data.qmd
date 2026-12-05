@@ -1,0 +1,226 @@
+# Tidy data {#sec-tidy-data}
+
+```{r}
+#| include: false
+source("_common.R")
+```
+
+## Introduction
+
+Physicists record data in whatever shape the instrument or the moment suggests: one column per detector channel, one file per run, one row per spectrum with a thousand columns of counts. Every one of those shapes is fine for recording. Most of them are awkward for analysis, because each needs its own code.
+
+The tidyverse asks for one shape, and in return every tool works on it. Hadley Wickham set out the idea in a paper called "Tidy Data" [@wickham2014tidy], and *R for Data Science* teaches it in its chapter on data tidying [@wickham2023r4ds]. A table is **tidy** when:
+
+1.  each variable is a column, and each column is a variable;
+2.  each observation is a row, and each row is an observation;
+3.  each value sits in its own cell.
+
+Physicists already know this shape as a lab notebook done right: one line per measurement, one column per quantity, units in the heading. The hard part, in practice, is deciding what counts as an observation. This chapter works through three examples where the answer is not obvious, and learns the two functions that convert between shapes, `pivot_longer()` and `pivot_wider()`.
+
+### Prerequisites
+
+```{r}
+library(tidyverse)
+```
+
+## A magnetometer, two ways
+
+A fluxgate magnetometer measures the three components of the magnetic field. The book's magnetometer file holds one day of readings, one per second:
+
+```{r}
+magnetometer <- read_csv("data/magnetometer.csv.gz")
+magnetometer
+```
+
+Is this tidy? It depends on the question, and that is the first lesson. If an observation is "the field vector at one instant", then each row is one observation and the three components are three variables. In that shape, a calculation that uses all three components at once is a single `mutate()`. The magnitude of the field is one line:
+
+```{r}
+magnetometer |>
+  mutate(b_total_nt = sqrt(bx_nt^2 + by_nt^2 + bz_nt^2))
+```
+
+Now suppose you want to plot all three components against time, one panel each. ggplot2 wants a single column of values, and a second column saying which component each value belongs to, so it can map that column to a facet. In that view an observation is "one component at one instant", and the table is too wide. `pivot_longer()` lengthens it:
+
+```{r}
+field_long <- magnetometer |>
+  pivot_longer(
+    cols = c(bx_nt, by_nt, bz_nt),
+    names_to = "component",
+    names_pattern = "b(.)_nt",
+    values_to = "field_nt"
+  )
+
+field_long
+```
+
+`cols` says which columns to stack. `names_to` names the new column that will hold the old column names, and `names_pattern` is a regular expression whose bracketed part keeps just the `x`, `y` or `z`. `values_to` names the column that holds the numbers. The table went from 86,400 rows of four columns to 259,200 rows of three.
+
+Plotting 86,400 points per panel is slow and shows nothing a one-minute average would not. `floor_date()`, from the lubridate package that comes with the tidyverse, rounds each time down to its minute, and a grouped summary averages within each minute:
+
+```{r}
+field_minutes <- field_long |>
+  mutate(minute = floor_date(time, "minute")) |>
+  group_by(component, minute) |>
+  summarise(field_nt = mean(field_nt)) |>
+  ungroup()
+```
+
+```{r}
+#| label: fig-magnetometer-components
+#| fig-cap: "One day of the geomagnetic field, one panel per component, averaged over each minute."
+#| fig-alt: "Three stacked line plots of magnetic field against time over one day. Each component drifts by tens of nanotesla over the day, and all three jump abruptly at about 14:20."
+#| fig-height: 5.5
+ggplot(field_minutes, aes(x = minute, y = field_nt)) +
+  geom_line(linewidth = 0.4) +
+  facet_wrap(~component, ncol = 1, scales = "free_y",
+             labeller = labeller(component = \(x) paste0("B", x))) +
+  labs(x = "Time (UTC)", y = "Field (nT)")
+```
+
+The slow swings are the quiet-day variation, driven by currents in the ionosphere that follow the Sun. The step at about 14:20 is a sudden impulse: a pressure pulse in the solar wind compressing Earth's magnetic field. It is visible in all three panels at once because they share a time axis, which is exactly what the long shape made easy.
+
+Neither shape is "the" tidy one. The wide table is tidy for vector arithmetic, the long one for plotting by component, and moving between them costs one function call. Keep whichever shape the next step wants.
+
+## Gamma-ray spectra in the wrong shape
+
+Many instruments write a spectrum as a single row: the detector name followed by the counts in each channel, a thousand or more columns wide. Here are three gamma-ray detectors, each recording the same source, a mix of caesium-137 and cobalt-60. The data are simulated; unfold the code if you want to see how.
+
+```{r}
+#| code-fold: true
+#| code-summary: "Simulate three gamma-ray spectra"
+set.seed(137)
+lines_kev <- c(661.657, 1173.228, 1332.492)
+line_counts <- c(9000, 4200, 3800)
+
+simulate_spectrum <- function(gain_kev, offset_kev, resolution) {
+  energy_kev <- offset_kev + gain_kev * (1:1024)
+  expected <- 400 * exp(-energy_kev / 350) + 15
+  for (i in seq_along(lines_kev)) {
+    sigma_kev <- resolution * sqrt(lines_kev[i])
+    expected <- expected +
+      line_counts[i] * gain_kev * dnorm(energy_kev, lines_kev[i], sigma_kev)
+  }
+  rpois(1024, expected)
+}
+
+calibration <- tribble(
+  ~detector, ~gain_kev, ~offset_kev, ~resolution,
+  "A",        1.46,     -2.0,       0.20,
+  "B",        1.61,      3.5,       0.30,
+  "C",        1.53,     -7.1,       0.25
+)
+
+spectra_wide <- calibration |>
+  mutate(counts = pmap(list(gain_kev, offset_kev, resolution), simulate_spectrum)) |>
+  select(detector, counts) |>
+  unnest_longer(counts, indices_to = "channel") |>
+  pivot_wider(names_from = channel, values_from = counts, names_prefix = "ch_")
+```
+
+```{r}
+spectra_wide
+```
+
+Three rows and 1,025 columns. The observation here is one count in one channel of one detector, so the channel number is a variable that has been smeared across a thousand column names. `pivot_longer()` puts it back:
+
+```{r}
+spectra <- spectra_wide |>
+  pivot_longer(
+    cols = starts_with("ch_"),
+    names_to = "channel",
+    names_prefix = "ch_",
+    names_transform = as.integer,
+    values_to = "counts"
+  )
+
+spectra
+```
+
+`names_prefix` strips the `ch_` and `names_transform` turns what is left into an integer, so `channel` is a number you can compute with.
+
+Each detector has its own energy calibration, a gain in keV per channel and an offset, kept in a separate table. Joining the two tables attaches the right calibration to every row, and one `mutate()` converts channels to energies:
+
+```{r}
+spectra <- spectra |>
+  left_join(calibration, join_by(detector)) |>
+  mutate(energy_kev = offset_kev + gain_kev * channel)
+```
+
+```{r}
+#| label: fig-gamma-spectra
+#| fig-cap: "Three calibrated gamma-ray spectra. The caesium-137 line at 662 keV and the two cobalt-60 lines at 1173 and 1333 keV line up across detectors."
+#| fig-alt: "Three overlaid gamma-ray spectra from 550 to 1450 keV. Each shows three peaks at the same energies, about 662, 1173 and 1333 keV. Detector A's peaks are the tallest and narrowest, detector B's the lowest and widest."
+spectra |>
+  filter(energy_kev > 550, energy_kev < 1450) |>
+  ggplot(aes(x = energy_kev, y = counts, colour = detector)) +
+  geom_step(linewidth = 0.4) +
+  labs(x = "Energy (keV)", y = "Counts per channel", colour = "Detector")
+```
+
+In channel number the three peaks sat in different places for each detector. In energy they line up, and the differences that remain are physics: detector A has the best resolution, so its peaks are the narrowest. That comparison took a pivot, a join and a mutate. Doing it with the wide table would have meant writing a loop over a thousand columns.
+
+## One row per event, or one per muon?
+
+The dimuon file from @sec-whole-game has one row per event, with four columns for each muon:
+
+```{r}
+dimuon <- read_csv("data/dimuon.csv.gz")
+names(dimuon)
+```
+
+For anything about the pair, like its invariant mass, this is the tidy shape: the pair is the observation. For anything about single muons, like how their pseudorapidities are distributed, the observation is a muon, and the table is too wide. This time each column name holds two pieces of information, which muon and which quantity, separated by an underscore. The special name `".value"` tells `pivot_longer()` that the second piece names an output column:
+
+```{r}
+muons <- dimuon |>
+  pivot_longer(
+    cols = starts_with("mu"),
+    names_to = c("muon", ".value"),
+    names_sep = "_"
+  )
+
+muons
+```
+
+Now there are two rows per event, one per muon, with columns `pt`, `eta`, `phi` and `charge`. Questions about single muons become one-liners. The detector's central barrel covers |η| < 1.2 and the endcaps cover the rest, so this counts muons by region:
+
+```{r}
+muons |>
+  mutate(region = if_else(abs(eta) < 1.2, "barrel", "endcap")) |>
+  count(muon, region)
+```
+
+`pivot_wider()` goes the other way, which is most useful for making a table for people to read. Here is the number of muons per run and region, laid out as a small table with one column per region:
+
+```{r}
+muons |>
+  mutate(region = if_else(abs(eta) < 1.2, "barrel", "endcap")) |>
+  count(run, region) |>
+  pivot_wider(names_from = region, values_from = n)
+```
+
+::: {.callout-tip title="Old code you may meet"}
+Before tidyr 1.0.0, released in 2019, the reshaping functions were `gather()` and `spread()`. They still work, and old scripts that use them still run, which is exactly the kind of stability you want. But they are *superseded*: they will not get new features, and `pivot_longer()` and `pivot_wider()` replace them. Write new code with the pivots. The same goes for `separate()`, which is superseded too, and for the `tidyr` functions marked *experimental* in their help pages, which may still change.
+:::
+
+## Code that others can read
+
+Tidy data has a companion, tidy code. The tidyverse style guide [@tidyverse-style] collects conventions that make code easier to read, and *R for Data Science* has a short chapter on them [@wickham2023r4ds]. The ones that matter most for physics:
+
+-   Name columns in `snake_case` and end each name with its unit: `field_nt`, `energy_kev`, `mass_gev`. A column called `E` will mean something different to the next person, and a column called `energy` leaves them guessing the unit.
+-   Put each verb of a pipeline on its own line, with the pipe at the end of the line. A pipeline then reads top to bottom like a list of steps.
+-   Put spaces around `<-`, `=`, `+` and the other operators, and after commas.
+-   Prefer the native pipe `|>`, which is part of R itself, to the older `%>%` from the magrittr package. Both work.
+
+None of this is decoration. An analysis that has to be checked, rerun or extended in five years will be read far more often than it is written.
+
+## Summary
+
+A table is tidy when each row is an observation, each column a variable and each cell one value. Deciding what the observation is comes first, and the answer can change from one step of an analysis to the next: the field vector or one component, a spectrum or one channel, a pair or one muon. `pivot_longer()` and `pivot_wider()` move between shapes, a join attaches information from another table, and once the data are tidy every tidyverse function works on them without special cases.
+
+## Exercises
+
+1.  Using `magnetometer` in its wide form, compute the change in the total field from one second to the next with `lag()`. At what time is the largest one-second jump? Is it during the sudden impulse?
+2.  Turn `muons` back into one row per event with `pivot_wider()`. Check that you recover the original table: `arrange()` both and compare with `all.equal()`.
+3.  For each detector in `spectra`, find the channel with the most counts between energies of 600 and 720 keV with `slice_max()`. Use that channel and the known energy of 661.657 keV to estimate each detector's gain, assuming the offsets are known. How close do you get to the true gains in `calibration`?
+4.  Is the star catalog in `data/stars.csv.gz` tidy? Describe a way of storing the same information that would not be.
+5.  Remake the run-by-region table so that it shows the fraction of muons in the barrel for each run, rather than counts.

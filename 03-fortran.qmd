@@ -1,0 +1,357 @@
+# From Fortran to the tidyverse {#sec-fortran}
+
+```{r}
+#| include: false
+source("_common.R")
+```
+
+## Introduction
+
+FORTRAN was designed so that a scientist could write `Y = A*X**2 + B` and have the machine work out the instructions [@backus1957]. That was abstraction, and in 1957 it was revolutionary. The tidyverse takes the same step one level up: where Fortran freed you from registers and memory addresses, dplyr frees you from loop counters and array bounds. You say which rows, which groups and which summary, and the loop is written for you, in compiled code.
+
+This chapter is for readers who learned to program with loops, whether in Fortran, C, IDL or anything else. It puts the loop you would write next to the tidyverse code that replaces it, shows when a loop is still the right tool, and then shows how much of Fortran is still underneath R, including how to call your own Fortran subroutines from a tidy pipeline. Your old code does not have to be thrown away.
+
+### Prerequisites
+
+```{r}
+library(tidyverse)
+```
+
+The examples use the dimuon data from @sec-whole-game. Computing the invariant mass is a job we will do often, so it is worth a function. A Fortran `FUNCTION` becomes an R function:
+
+```{r}
+invariant_mass <- function(pt1, eta1, phi1, pt2, eta2, phi2) {
+  sqrt(2 * pt1 * pt2 * (cosh(eta1 - eta2) - cos(phi1 - phi2)))
+}
+
+dimuon <- read_csv("data/dimuon.csv.gz") |>
+  mutate(
+    mass_gev = invariant_mass(mu1_pt, mu1_eta, mu1_phi, mu2_pt, mu2_eta, mu2_phi)
+  )
+```
+
+The function takes whole columns, not single numbers. Every operation inside it works element by element on vectors, so one call computes all 119,528 masses. There is no loop in sight, but there is one underneath: R's arithmetic runs a loop in compiled C over the elements, which is why it is fast [@wickham2019advr, chap. 24].
+
+## A selection and a sum
+
+Here is the kind of loop every physicist has written: the mean mass of the pairs above 60 GeV.
+
+```fortran
+total = 0.0d0
+nsel = 0
+do i = 1, n
+   if (mass(i) > 60.0d0) then
+      total = total + mass(i)
+      nsel = nsel + 1
+   end if
+end do
+mean_mass = total / nsel
+```
+
+Ten lines, two accumulators to initialise, an index to manage and a division that fails if nothing passed the cut. In R the whole loop is one expression, by logical indexing:
+
+```{r}
+mean(dimuon$mass_gev[dimuon$mass_gev > 60])
+```
+
+In the tidyverse it is a sentence: filter the table, then summarise it.
+
+```{r}
+dimuon |>
+  filter(mass_gev > 60) |>
+  summarise(mean_mass_gev = mean(mass_gev), n = n())
+```
+
+Both R versions say *what* to compute. Neither can get the bounds wrong, forget to reset an accumulator, or divide by a stale count.
+
+## Groups without bookkeeping
+
+Now do it for each run. In Fortran you need an array of accumulators, one per run, and a way to turn a run number into an array index:
+
+```fortran
+total = 0.0d0
+nsel = 0
+do i = 1, n
+   if (mass(i) > 60.0d0) then
+      k = run(i) - 2300            ! assumes runs are numbered 2301 to 2308
+      total(k) = total(k) + mass(i)
+      nsel(k) = nsel(k) + 1
+   end if
+end do
+do k = 1, 8
+   print *, 2300 + k, total(k) / nsel(k), nsel(k)
+end do
+```
+
+That code works only for this data set. It hard-codes how many runs there are and how they are numbered, and the day a run 2309 appears it writes past the end of an array. The tidyverse version discovers the groups from the data:
+
+```{r}
+dimuon |>
+  filter(mass_gev > 60) |>
+  group_by(run) |>
+  summarise(mean_mass_gev = mean(mass_gev), n = n())
+```
+
+`group_by()` is the abstraction that Fortran lacks. Grouping by two variables, say run and the charge of the leading muon, is a change of one line in R and a redesign in Fortran.
+
+## A simulation with no loops
+
+Loops are not only for data. Simulations are where most physicists first write nested loops, and many simulations can be written without them. Take Brownian motion, the random walk of a particle kicked by molecules, which Einstein explained in 1905 [@einstein1905]. Each particle takes a sequence of independent random steps. The Fortran is two nested loops:
+
+```fortran
+msd = 0.0d0
+do p = 1, nparticles
+   x = 0.0d0
+   y = 0.0d0
+   do s = 1, nsteps
+      x = x + gauss()              ! one standard normal random number
+      y = y + gauss()
+      msd(s) = msd(s) + x**2 + y**2
+   end do
+end do
+msd = msd / nparticles
+```
+
+In the tidyverse you build a table with one row for every particle at every step, draw all the random kicks at once, and let a cumulative sum within each particle turn kicks into positions:
+
+```{r}
+set.seed(1905)
+
+walks <- expand_grid(particle = 1:500, step = 1:1000) |>
+  mutate(dx = rnorm(n()), dy = rnorm(n())) |>
+  group_by(particle) |>
+  mutate(x = cumsum(dx), y = cumsum(dy)) |>
+  ungroup()
+
+walks
+```
+
+The loop over steps became `cumsum()` and the loop over particles became `group_by()`. The mean squared displacement at each step is a grouped summary, this time grouped by step:
+
+```{r}
+msd <- walks |>
+  group_by(step) |>
+  summarise(msd = mean(x^2 + y^2))
+```
+
+For a random walk in two dimensions with unit variance per step in each direction, the mean squared displacement grows as ⟨r²⟩ = 2*s*, so its slope against the step number should be 2, and the diffusion coefficient, defined by ⟨r²⟩ = 4*Dt* in two dimensions, should be 0.5 in these units. A straight-line fit through the origin checks it:
+
+```{r}
+fit <- lm(msd ~ 0 + step, data = msd)
+coef(fit)
+coef(fit) / 4
+```
+
+The slope is `r round(coef(fit), 2)` rather than exactly 2, which is what 500 walks should give: each walk's squared displacement scatters by about 100% around its mean, so the average of 500 of them is uncertain by about 1/√500, or 4.5%.
+
+```{r}
+#| label: fig-random-walks
+#| fig-cap: "Brownian motion without a loop."
+#| fig-subcap:
+#|   - "Eight of the 500 random walks."
+#|   - "The mean squared displacement grows linearly, with slope 2 (dashed), as Einstein's theory predicts."
+#| fig-alt:
+#|   - "Eight tangled random-walk trajectories starting from the origin."
+#|   - "Mean squared displacement rising in a nearly straight line from 0 to about 2000 over 1000 steps, with a dashed line of slope 2 lying on top of it."
+#| layout-ncol: 2
+#| fig-width: 4
+#| fig-height: 4
+walks |>
+  filter(particle <= 8) |>
+  ggplot(aes(x, y, group = particle, colour = factor(particle))) +
+  geom_path(linewidth = 0.3, show.legend = FALSE) +
+  coord_equal() +
+  labs(x = "x", y = "y")
+
+ggplot(msd, aes(step, msd)) +
+  geom_line() +
+  geom_abline(slope = 2, intercept = 0, linetype = "dashed", colour = "firebrick") +
+  labs(x = "Step", y = "Mean squared displacement")
+```
+
+Half a million random kicks, cumulated and summarised, with no index variable anywhere.
+
+## When a loop is the right tool
+
+Some calculations really are sequential: each step needs the result of the one before, through a function that is not a simple sum. Integrating an equation of motion is the classic case. A ball falling through air feels gravity and a drag force proportional to the square of its speed, so
+
+$$
+\frac{dv}{dt} = g - k v^2 ,
+$$
+
+where *k* is the drag coefficient divided by the mass. The speed at the next instant depends on the square of the speed now, so `cumsum()` cannot help. Write the loop, and write it the way *Advanced R* recommends: create the output vector at full length before the loop, rather than growing it one element at a time, which forces R to copy the vector at every step [@wickham2019advr, sec. 5.3].
+
+```{r}
+fall_with_drag <- function(k, dt = 0.01, t_max = 15, g = 9.81) {
+  n <- round(t_max / dt) + 1
+  v <- numeric(n)                  # allocate once, before the loop
+  for (i in 2:n) {
+    v[i] <- v[i - 1] + (g - k * v[i - 1]^2) * dt
+  }
+  tibble(t_s = (seq_len(n) - 1) * dt, v_ms = v)
+}
+```
+
+The outer loop, over different values of *k*, is the kind purrr's `map()` replaces [@wickham2023r4ds; @wickham2019advr, chap. 9]. `map()` applies a function to each element of a vector and returns a list; stored in a column and unnested, the list becomes one tidy table of all the runs:
+
+```{r}
+falls <- tibble(k = c(0.002, 0.005, 0.01, 0.02)) |>
+  mutate(trajectory = map(k, fall_with_drag)) |>
+  unnest(trajectory)
+
+falls
+```
+
+Setting *dv*/*dt* = 0 gives the terminal speed, √(*g*/*k*), which the plot should approach:
+
+```{r}
+#| label: fig-drag
+#| fig-cap: "Falling with quadratic drag. Each curve approaches its terminal speed (dashed)."
+#| fig-alt: "Four curves of speed against time over 15 seconds, each rising and levelling off at a dashed horizontal line: about 70, 44, 31 and 22 metres per second for increasing drag."
+ggplot(falls, aes(t_s, v_ms, colour = factor(k))) +
+  geom_line() +
+  geom_hline(
+    aes(yintercept = sqrt(9.81 / k), colour = factor(k)),
+    data = distinct(falls, k),
+    linetype = "dashed"
+  ) +
+  labs(x = "Time (s)", y = "Speed (m/s)", colour = expression(italic(k) ~ (m^-1)))
+```
+
+The rule of thumb: describe results with verbs when the work is a selection, a transformation or a summary, which covers almost all data analysis. Write a loop when each step genuinely depends on the last. And when the loop is slow, the cure is often to move its expensive inner part into compiled code, which is the next subject. My N-body package orbitr [@orbitr] is built that way: its time loop is ordinary R, and the costly part of each step, summing the gravitational pull of every body on every other, runs in compiled C++.
+
+## Fortran is still inside R
+
+R and Fortran are closer relatives than they look.
+
+Both count from 1. Both store a matrix **column by column**, so the elements of a column sit next to each other in memory. Build a matrix and look at the order in which R stores it:
+
+```{r}
+m <- matrix(1:6, nrow = 2)
+m
+as.vector(m)
+```
+
+The numbers run down the first column, then the second: column-major order, exactly as in Fortran and the reverse of C. When you hand an R matrix to Fortran code, no transposing is needed.
+
+R's linear algebra *is* Fortran. `solve()` calls the LAPACK routine `DGESV`, `qr()` and therefore `lm()` use a modified version of LINPACK's `DQRDC`, and `eigen()` calls LAPACK's eigenvalue routines; all of these libraries were written in Fortran, and R ships them. `La_version()` reports which LAPACK your R is using:
+
+```{r}
+La_version()
+```
+
+Here is LAPACK doing physics. Three equal masses on a line are joined to each other and to two walls by four equal springs. The squared frequencies of the normal modes are the eigenvalues of the stiffness matrix divided by the mass, and the mode shapes are its eigenvectors:
+
+```{r}
+k_over_m <- 1                       # spring constant / mass, in s^-2
+stiffness <- k_over_m * matrix(
+  c( 2, -1,  0,
+    -1,  2, -1,
+     0, -1,  2),
+  nrow = 3
+)
+
+modes <- eigen(stiffness, symmetric = TRUE)
+sqrt(modes$values)                  # angular frequencies, rad/s
+round(modes$vectors, 3)             # one mode shape per column
+```
+
+The frequencies come out as √(2 + √2), √2 and √(2 − √2) rad/s, the textbook result. The slowest mode, in the last column, moves all three masses the same way; the middle one holds the centre mass still while the outer two swing against each other; and the fastest, in the first column, moves the centre mass against the outer two.
+
+## Calling your own Fortran
+
+You can call your own Fortran subroutines from R with `.Fortran()`. Here is the selection-and-sum loop from earlier as a Fortran 90 subroutine. `.Fortran()` passes every argument by reference, so results come back through arguments, the way Fortran programmers are used to. (The name has no underscore because `.Fortran()` handles such names unreliably.)
+
+```{r}
+fortran_source <- "
+subroutine selmean(n, x, cut, total, nsel)
+  implicit none
+  integer, intent(in) :: n
+  double precision, intent(in) :: x(n), cut
+  double precision, intent(out) :: total
+  integer, intent(out) :: nsel
+  integer :: i
+  total = 0.0d0
+  nsel = 0
+  do i = 1, n
+    if (x(i) > cut) then
+      total = total + x(i)
+      nsel = nsel + 1
+    end if
+  end do
+end subroutine selmean
+"
+```
+
+::: {.callout-note title="You need a Fortran compiler for this section"}
+On Windows, install Rtools, which includes gfortran. On macOS, CRAN's [tools page](https://mac.r-project.org/tools/) links to the gfortran build R expects. On Linux, install `gfortran` from your distribution. Everything else in the book works without a compiler.
+:::
+
+`R CMD SHLIB` compiles it with the same compiler that built R, and `dyn.load()` loads the result into the running session:
+
+```{r}
+dir.create("scratch", showWarnings = FALSE)
+writeLines(fortran_source, "scratch/selmean.f90")
+
+system2(
+  file.path(R.home("bin"), "R"),
+  c("CMD", "SHLIB", "scratch/selmean.f90"),
+  stdout = FALSE
+)
+dyn.load(paste0("scratch/selmean", .Platform$dynlib.ext))
+```
+
+A short R function hides the call. Note the types: Fortran `integer` must be an R integer and `double precision` an R double, so `0L` and `0` are not interchangeable here.
+
+```{r}
+fortran_mean_above <- function(x, cut) {
+  result <- .Fortran(
+    "selmean",
+    n = length(x),
+    x = as.double(x),
+    cut = as.double(cut),
+    total = 0,
+    nsel = 0L
+  )
+  result$total / result$nsel
+}
+```
+
+Now the Fortran runs inside a tidy pipeline, once per group, and agrees with dplyr:
+
+```{r}
+dimuon |>
+  group_by(run) |>
+  summarise(
+    fortran = fortran_mean_above(mass_gev, 60),
+    dplyr = mean(mass_gev[mass_gev > 60])
+  )
+```
+
+This is how decades of physics code stays useful: the numerical core stays in Fortran, and the data handling around it moves to tools that are easier to read and change. For anything beyond a quick experiment, put the Fortran in the `src/` folder of an R package, where R compiles it for you, and consider the newer `.Call()` interface, which the R documentation describes as more flexible and faster; *Writing R Extensions*, R's manual for package authors, explains both.
+
+## Summary
+
+A loop that selects, transforms or summarises becomes a chain of verbs: `filter()` for the `IF`, `mutate()` for the arithmetic, `group_by()` for the arrays of accumulators, `summarise()` for the sums. A simulation built from independent random steps becomes a table and a cumulative sum. A truly sequential calculation stays a loop, written with its output allocated up front, and purrr's `map()` replaces the loop around it. Underneath, R is closer to Fortran than it looks: column-major matrices, indices from 1, LAPACK and LINPACK for linear algebra, and `.Fortran()` for your own code.
+
+## Exercises
+
+1.  Translate this loop into a dplyr pipeline on the magnetometer data, which has one reading per second: for each hour of the day, compute the root-mean-square deviation of `bx_nt` from that hour's mean. Which hour is the most disturbed?
+
+    ```fortran
+    do h = 0, 23
+       s = 0.0d0
+       s2 = 0.0d0
+       do i = 1, 3600
+          b = bx(3600*h + i)
+          s = s + b
+          s2 = s2 + b**2
+       end do
+       rms(h) = sqrt(s2/3600 - (s/3600)**2)
+    end do
+    ```
+
+2.  Extend the random walk to three dimensions. What slope do you expect for the mean squared displacement against step number, and what diffusion coefficient? Check both.
+3.  Add `k = 0` to the drag simulation and compare the result with free fall, *v* = *gt*. How large is the error of the simple integration after 15 seconds, and how does it change if you halve `dt`?
+4.  Extend the normal-mode example to five masses and four, six springs, and plot the five mode shapes as lines against mass number.
+5.  If you have a Fortran compiler, write a subroutine that computes the invariant mass of every pair from six input arrays and returns an output array. Check it against `invariant_mass()`.

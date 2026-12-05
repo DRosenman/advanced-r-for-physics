@@ -1,0 +1,96 @@
+project:
+  type: book
+  output-dir: _book
+  resources:
+    - data/*.csv.gz   # the book's data sets, downloadable from the site
+    # When the book gets its daverosenman.com subdomain, add a CNAME file to
+    # the project root and list it here, so GitHub Pages keeps the domain.
+
+book:
+  title: "Advanced R for Physics"
+  subtitle: "Tidy Data, Compression, and Tools That Last"
+  author: "Dave Rosenman"
+  # TODO: set once the subdomain is chosen, e.g.
+  # site-url: https://<subdomain>.daverosenman.com
+  repo-url: https://github.com/DRosenman/advanced-r-for-physics
+  repo-actions: [edit, issue]
+  search: true
+  favicon: logo.svg
+  cover-image: logo.svg
+  cover-image-alt: "Advanced R for Physics hex logo: an electron-positron pair spiralling out of one point, as in a bubble chamber, behind a teal R"
+  sidebar:
+    style: docked
+    logo: logo.svg
+    collapse-level: 1
+    tools:
+      - icon: book
+        href: https://rforphysics.daverosenman.com
+        text: R for Physics, the companion book
+      - icon: person-circle
+        href: https://daverosenman.com
+        text: About the author
+  page-footer:
+    left: "Copyright 2026 [Dave Rosenman](about.qmd). Free to read under CC BY-NC-ND 4.0. Built with [Quarto](https://quarto.org)."
+    center: "The views and opinions expressed in this book are my own and do not represent those of my employer or any organization I am affiliated with."
+    right: "[R for Physics](https://rforphysics.daverosenman.com) · [orbit-r.com](https://orbit-r.com) · [Orbital Mechanics with R](https://book.orbit-r.com) · [daverosenman.com](https://daverosenman.com)"
+  chapters:
+    - index.qmd
+    - intro.qmd
+    - part: part-whole-game.qmd
+      chapters:
+        - 01-whole-game.qmd
+        - 02-tidy-data.qmd
+        - 03-fortran.qmd
+    - part: part-compression.qmd
+      chapters:
+        - 04-entropy.qmd
+        - 05-huffman.qmd
+        - 06-lempel-ziv.qmd
+        - 07-deflate.qmd
+        - 08-bzip2.qmd
+        - 09-xz.qmd
+        - 10-modern-codecs.qmd
+    - part: part-big-data.qmd
+      chapters:
+        - 11-memory.qmd
+        - 12-r-formats.qmd
+        - 13-parquet.qmd
+        - 14-arrow.qmd
+        - 15-duckdb.qmd
+    - part: part-physics.qmd
+      chapters:
+        - 16-figures.qmd
+        - 17-capstone.qmd
+        - 18-lasting.qmd
+    - references.qmd
+  appendices:
+    - about.qmd
+
+bibliography: references.bib
+link-citations: true
+
+# Every chapter is executed with R/knitr. `freeze: auto` caches results so a
+# chapter is only re-run when its source changes. Commit _freeze/ so the site
+# can be published from CI without R installed.
+execute:
+  freeze: auto
+  echo: true
+  warning: false
+  message: false
+
+callout-icon: false
+code-overflow: wrap
+number-depth: 2
+
+format:
+  html:
+    theme: cosmo
+    toc: true
+    toc-depth: 3
+    number-sections: true
+    fig-width: 7
+    fig-height: 4.5
+    code-copy: true
+    code-tools: false
+    smooth-scroll: true
+    link-external-newwindow: true

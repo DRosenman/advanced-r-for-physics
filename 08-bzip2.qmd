@@ -1,0 +1,243 @@
+# bzip2 and the Burrows–Wheeler transform {#sec-bzip2}
+
+```{r}
+#| include: false
+source("_common.R")
+```
+
+## Introduction
+
+Every method so far compresses data in the order it arrives. In 1983 David Wheeler, at the Cambridge Computer Laboratory, had a stranger idea: first rearrange the data so that it compresses better, in a way that can be undone. He and Michael Burrows published the method in 1994 as a research report from Digital Equipment Corporation's Systems Research Center [@burrows1994], and Julian Seward built the bzip2 compressor on it, first released in July 1996.
+
+The rearrangement, now called the **Burrows–Wheeler transform** (BWT), sorts every rotation of a block of text and keeps only the last column of the sorted table. Characters that are followed by similar text end up next to each other, so the output is full of long runs of the same character, which are easy to compress. That the transform can be reversed at all, with no information beyond the transformed text and an end marker, looks like a magic trick the first time you see it. This chapter builds it, undoes it, and then uses the real bzip2.
+
+### Prerequisites
+
+```{r}
+library(tidyverse)
+```
+
+## The transform
+
+Take a short string and add an end marker, `$`, that appears nowhere else. List every rotation of it, sort the rotations, and read off the last character of each:
+
+```{r}
+word <- "positron_proton"
+s <- paste0(word, "$")
+n <- nchar(s)
+
+rotations <- vapply(0:(n - 1), \(i) paste0(substring(s, i + 1), substr(s, 1, i)), character(1))
+
+table_sorted <- tibble(rotation = sort(rotations, method = "radix")) |>
+  mutate(
+    first = substr(rotation, 1, 1),
+    last = substr(rotation, n, n)
+  )
+
+table_sorted
+```
+
+`sort(method = "radix")` sorts by raw character codes, the same on every computer, so `$` sorts before `_`, which sorts before the letters. The transform is the `last` column read top to bottom:
+
+```{r}
+paste(table_sorted$last, collapse = "")
+```
+
+Look at why letters cluster. The two rotations that begin with `n` sit next to each other in the sorted table, so their last characters, the letters that come just *before* each `n` in the original, sit next to each other too. Both are `o`, because both `n`s in "positron_proton" end an `on`. Likewise, both the `$` and the `_` follow an `n`, so the transform begins `nn`. In a long text the effect is much stronger. Nearly every occurrence of `he` in English is preceded by `t`, `s` or a space, so the rotations beginning with `he` contribute a long stretch made mostly of those few letters.
+
+Here is the transform as a function:
+
+```{r}
+bwt <- function(text) {
+  s <- paste0(text, "$")
+  n <- nchar(s)
+  rotations <- vapply(0:(n - 1), \(i) paste0(substring(s, i + 1), substr(s, 1, i)), character(1))
+  sorted <- sort(rotations, method = "radix")
+  paste(substr(sorted, n, n), collapse = "")
+}
+```
+
+Real implementations never build the table of rotations, which would take memory proportional to the square of the block length. They sort the starting positions of the rotations directly, with algorithms related to the suffix arrays of computational biology, where the BWT also turns up in software that aligns DNA sequences.
+
+## Undoing it
+
+The reverse transform rests on one observation. The `first` column is just the `last` column sorted, so the decoder knows both. And because every row is a rotation, the last character of each row comes immediately before its first character in the original text. With a little bookkeeping about which occurrence of each letter is which, that is enough to walk backwards through the text one character at a time, starting from the row that ends in `$`:
+
+```{r}
+inverse_bwt <- function(transformed) {
+  last <- strsplit(transformed, "")[[1]]
+  n <- length(last)
+  # Where does each row go when its last character moves to the front?
+  # A stable sort of the last column answers that.
+  step_back <- integer(n)
+  step_back[order(last, method = "radix")] <- seq_len(n)
+
+  out <- character(n)
+  row <- which(last == "$")
+  for (k in n:1) {
+    out[k] <- last[row]
+    row <- step_back[row]
+  }
+  paste(out[-n], collapse = "")
+}
+
+inverse_bwt(bwt(word))
+```
+
+The key is that a stable sort keeps equal letters in their original order, so the third `o` in the last column is the third `o` in the first column. *Advanced R* would call `step_back` a lookup table built by subsetting [@wickham2019advr, chap. 4]: one line of vectorised R replaces the bookkeeping.
+
+## Why it compresses
+
+On a few words the transform is a curiosity. On a page of text it is powerful. Here is a paragraph of physics prose, transformed:
+
+```{r}
+paragraph <- paste(
+  "the muon is an unstable particle with the same charge as the electron",
+  "but about two hundred times the mass. the muon decays to an electron",
+  "and two neutrinos with a mean lifetime of about two microseconds, and",
+  "the muons made by cosmic rays in the upper atmosphere reach the ground",
+  "only because time dilation stretches that lifetime in the frame of the",
+  "earth. the same muons are a background in every underground detector,",
+  "and the deeper the detector the fewer the muons that reach it."
+)
+paragraph <- gsub(" ", "_", paragraph)
+transformed <- bwt(paragraph)
+
+substr(transformed, 1, 120)
+```
+
+Runs of `e`, `t`, `_` and `h` appear everywhere. `consecutive_id()` from dplyr numbers the runs, which makes them easy to count:
+
+```{r}
+run_lengths <- function(text) {
+  tibble(char = strsplit(text, "")[[1]]) |>
+    mutate(run = consecutive_id(char)) |>
+    count(run)
+}
+
+tibble(
+  version = c("original", "transformed"),
+  mean_run_length = c(
+    mean(run_lengths(paragraph)$n),
+    mean(run_lengths(transformed)$n)
+  )
+)
+```
+
+bzip2 then turns the runs into small numbers with **move-to-front coding**. Keep a list of the alphabet; for each character, output its current position in the list and move it to the front. A run of identical characters becomes a run of zeros after its first character, and characters that were used recently get small numbers:
+
+```{r}
+move_to_front <- function(chars, alphabet) {
+  out <- integer(length(chars))
+  for (i in seq_along(chars)) {
+    position <- match(chars[i], alphabet)
+    out[i] <- position - 1L
+    alphabet <- c(chars[i], alphabet[-position])
+  }
+  out
+}
+
+transformed_chars <- strsplit(transformed, "")[[1]]
+mtf <- move_to_front(transformed_chars, sort(unique(transformed_chars), method = "radix"))
+
+head(mtf, 40)
+mean(mtf == 0)
+```
+
+About a third of the output is zero, and small numbers dominate the rest. Compare the entropy of the original characters with the entropy of the move-to-front numbers, using the function from @sec-entropy:
+
+```{r}
+entropy_bits <- function(x) {
+  p <- table(x) / length(x)
+  -sum(p * log2(p))
+}
+
+c(
+  original_characters = entropy_bits(strsplit(paragraph, "")[[1]]),
+  after_bwt_and_mtf = entropy_bits(mtf)
+)
+```
+
+The transform did not remove any information; it can be undone exactly. It moved the information into a form whose single-symbol statistics a Huffman code can exploit. The gain on one paragraph is modest, because a paragraph offers few repeated contexts. It grows with the length of the block. To show that, we need a faster transform. Because the end marker is unique and sorts first, sorting the rotations gives the same order as sorting the *suffixes*, the tails of the text starting at each position, and R can sort those directly. Each output character is then the one just before its suffix:
+
+```{r}
+bwt_fast <- function(text) {
+  s <- paste0(text, "$")
+  n <- nchar(s)
+  starts <- order(substring(s, 1:n), method = "radix")
+  chars <- strsplit(s, "")[[1]]
+  paste(chars[ifelse(starts == 1, n, starts - 1)], collapse = "")
+}
+
+identical(bwt_fast(paragraph), bwt(paragraph))
+```
+
+Now take a longer text, the source of this very chapter. Keep only its plain ASCII characters, so that every character is one byte, and remove its `$` signs, so that the end marker stays unique. Then transform blocks of increasing length:
+
+```{r}
+chapter <- readLines("08-bzip2.qmd", encoding = "UTF-8") |>
+  paste(collapse = "\n") |>
+  iconv(from = "UTF-8", to = "ASCII", sub = "") |>
+  gsub(pattern = "$", replacement = "", fixed = TRUE)
+
+bits_after_bwt <- function(block_size) {
+  block <- substr(chapter, 1, block_size)
+  chars <- strsplit(bwt_fast(block), "")[[1]]
+  entropy_bits(move_to_front(chars, sort(unique(chars), method = "radix")))
+}
+
+tibble(block_size = c(500, 1000, 2000, 4000, 8000, 16000)) |>
+  mutate(
+    original_bits = map_dbl(block_size, \(b) entropy_bits(strsplit(substr(chapter, 1, b), "")[[1]])),
+    bwt_mtf_bits = map_dbl(block_size, bits_after_bwt)
+  )
+```
+
+The longer the block, the more contexts repeat, and the further the entropy falls. That is why bzip2 uses blocks of up to 900 kilobytes. Its full pipeline adds two run-length encoding stages and a Huffman code, with several code tables chosen for different stretches of each block.
+
+## bzip2 in R
+
+R has bzip2 built in. `memCompress(x, "bzip2")` compresses a raw vector, `bzfile()` opens a connection to a `.bz2` file, and readr reads and writes `.csv.bz2` by extension. Every bzip2 stream begins with the letters `BZh` and a digit giving the block size in hundreds of kilobytes; R uses the largest, 900 kB:
+
+```{r}
+csv_bytes <- memDecompress(
+  readBin("data/dimuon.csv.gz", "raw", file.size("data/dimuon.csv.gz")),
+  type = "gzip"
+)
+bz <- memCompress(csv_bytes, type = "bzip2")
+rawToChar(bz[1:4])
+```
+
+Text made of digits suits the transform well. Here is the dimuon CSV compressed with gzip and bzip2, with the time each takes to compress and to decompress:
+
+```{r}
+time_codec <- function(method) {
+  compress_s <- system.time(packed <- memCompress(csv_bytes, type = method))[["elapsed"]]
+  decompress_s <- system.time(memDecompress(packed, type = method))[["elapsed"]]
+  tibble(
+    method = method,
+    megabytes = length(packed) / 1e6,
+    compress_s = compress_s,
+    decompress_s = decompress_s
+  )
+}
+
+map(c("gzip", "bzip2"), time_codec) |>
+  list_rbind()
+```
+
+bzip2 makes the smaller file, and it pays for it in time, in both directions. Decompression is where it differs most from the Lempel–Ziv methods: an LZ77 decoder just copies bytes, while a BWT decoder must undo the sort, which is much more work. Because each 900 kB block is transformed independently, though, bzip2 is easy to parallelise, and tools like `pbzip2` and `lbzip2` compress and decompress on many cores at once.
+
+bzip2 earned a place in many archives in the late 1990s and 2000s, including Linux source tarballs and the Wikipedia database dumps. For new work, xz and Zstandard usually beat it on both size and speed (@sec-xz, @sec-modern), and Parquet does not offer it at all. But its files remain readable everywhere, its format has not changed since version 1.0, and the idea at its heart, sorting to expose structure, is one of the most beautiful in the subject.
+
+## Summary
+
+The Burrows–Wheeler transform sorts all rotations of a block and keeps the last column, which groups together characters that precede similar contexts. It is reversible from the transformed text alone, using a stable sort to track which occurrence of each character is which. Move-to-front coding turns its runs into mostly zeros, and a Huffman code finishes the job. In R, `memCompress()`, `bzfile()` and readr all speak bzip2. It compresses text more tightly than gzip, but it is slower, especially to decompress.
+
+## Exercises
+
+1.  Apply `bwt()` to `"banana"` and then to `"abracadabra"`. Check that `inverse_bwt()` recovers both.
+2.  The transform needs an end marker that does not occur in the text. What goes wrong in `inverse_bwt()` if the text contains `$`?
+3.  Compute the mean run length after the transform for a string of random letters of the same length as `paragraph`, made with `sample(letters, 600, replace = TRUE)`. Why is there almost no improvement?
+4.  Compress the star catalog CSV with gzip, bzip2 and xz using `memCompress()`. Which is smallest? Which is fastest to decompress?
+5.  Write the magnetometer data with `write_csv()` to files ending in `.csv.gz` and `.csv.bz2`. Compare the sizes and the time `read_csv()` takes to read each.

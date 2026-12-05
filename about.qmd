@@ -1,0 +1,26 @@
+# About the Author {.unnumbered}
+
+**Dave Rosenman** is a computational physicist and data analytics engineer. He holds a B.S. in Physics from The College of New Jersey and an earlier degree in Political Science from Temple University, and is working toward an M.S. in Computer Science at Georgia Tech, specializing in artificial intelligence. He is currently an Infrastructure and Operations Engineer at Optum.
+
+He began his career in R at the New Jersey Department of Environmental Protection, where he was the lead programmer on the *2016 New Jersey Integrated Water Quality Assessment Report*, the state's assessment of its surface waters under the Clean Water Act. He built the application, in R, that downloaded and assessed the water quality data behind the report, and is listed as its co-author. Since then his work has mostly combined SQL Server with R and Python.
+
+His work in computational physics has three parts:
+
+- **orbitr** (<https://orbit-r.com>), his software: a tidy N-body simulation engine for R, on CRAN, with its own book, *Orbital Mechanics with R* (<https://book.orbit-r.com>).
+- ***R for Physics*** (<https://rforphysics.daverosenman.com>), his introduction to R for undergraduate physicists.
+- ***Advanced R for Physics***, this book, for working physicists.
+
+He is also the author of other open-source packages, among them `sqlserverconnect`, an R package on CRAN for connecting R to SQL Server, and `polars_mssql`, a Python package on PyPI for working with SQL Server data in Polars. He lives in Newtown, Pennsylvania, with his wife, Kerry.
+
+## Where to find things {.unnumbered}
+
+- **This book's source:** <https://github.com/DRosenman/advanced-r-for-physics>. Corrections, bug reports and suggestions are welcome there.
+- **R for Physics:** <https://rforphysics.daverosenman.com>, the place to start if you are new to R.
+- **orbitr** and ***Orbital Mechanics with R***: <https://orbit-r.com> and <https://book.orbit-r.com>.
+- **Personal site:** <https://daverosenman.com>: projects, writing, and contact.
+
+If you use the book in a course or a research group, he would like to hear about it.
+
+---
+
+*The views and opinions expressed in this book are my own and do not represent those of my employer or any organization I am affiliated with.*

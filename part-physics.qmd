@@ -1,0 +1,3 @@
+# Physics that lasts {.unnumbered}
+
+The last part is the reason for everything before it. @sec-figures turns the book's data sets into figures worth publishing with ggplot2: a Hertzsprung–Russell diagram, a map of the sky, the orbits of the inner planets from an orbitr simulation and a geomagnetic disturbance. @sec-capstone is one complete analysis, from a compressed file to a measurement of the Υ resonances and the detector's momentum resolution, in a few dozen lines of tidy code. @sec-lasting collects the habits that let someone, perhaps you, rerun that analysis in ten years and get the same answer: untouched raw data, Quarto documents, pinned package versions and formats that will still open.

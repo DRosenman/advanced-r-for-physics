@@ -1,0 +1,123 @@
+# R's own formats: CSV and RDS {#sec-r-formats}
+
+```{r}
+#| include: false
+source("_common.R")
+```
+
+## Introduction
+
+Without any extra packages, R can store a table in two kinds of file. One is text: CSV and its relatives, readable by anything. The other is R's own binary format, RDS, which stores any R object exactly but which only R reads. Each is the right choice for some jobs, and the reasons are the ones this book keeps returning to: who needs to read the file, for how long, and how faithfully.
+
+### Prerequisites
+
+```{r}
+library(tidyverse)
+```
+
+```{r}
+dir.create("scratch", showWarnings = FALSE)
+```
+
+## CSV: the format that outlives everything
+
+A CSV file is plain text: one line per row, values separated by commas. Its common form is written down in RFC 4180 [@rfc4180], but its real strength is that it needs no specification at all. Every spreadsheet, every language and every operating system reads it, and so does a person with a text editor. A CSV file written in 1985 is as readable today as the day it was written, and that will still be true when every binary format in this book has been replaced.
+
+readr reads and writes it, with compression by file extension, as earlier chapters showed. Its one serious weakness is that text has no types. Every reader has to guess whether a column holds integers, decimals, dates or text, and readr prints its guesses when it reads a file:
+
+```{r}
+#| message: true
+dimuon <- read_csv("data/dimuon.csv.gz")
+```
+
+Guessing works most of the time, and fails in ways that matter: a column of detector IDs with leading zeros, read as numbers, silently loses them. The cure is to state the types. `col_types` accepts a full specification, as in @sec-memory, or a compact string with one letter per column, `i` for integer, `d` for double, `c` for character, `l` for logical:
+
+```{r}
+dimuon <- read_csv("data/dimuon.csv.gz", col_types = "iidddidddi")
+dimuon
+```
+
+Precision is the second thing to watch. Text holds numbers as decimal digits, and a double needs up to 17 significant digits to be written down exactly. readr's `write_csv()` writes enough digits; base R's `write.csv()` writes 15, which is not always enough. Reading has a subtlety too. readr's parser is built for speed, and for full-precision doubles it does not always return exactly the number that was written. Here a hundred thousand random doubles go through a round trip, and the fraction that come back bit-for-bit identical is counted:
+
+```{r}
+set.seed(4180)
+random_doubles <- tibble(x = rnorm(1e5) * 10^runif(1e5, -5, 5))
+
+write_csv(random_doubles, "scratch/random.csv")
+back <- read_csv("scratch/random.csv", col_types = "d")
+mean(back$x == random_doubles$x)
+```
+
+The ones that differ are off by one unit in the last binary place, about one part in 10<sup>16</sup>, far below any physical significance. And for measured data written at its real precision, the round trip is exact. The dimuon file stores momenta to 1 MeV and angles to 10<sup>−4</sup>, so every value has a short decimal form, and every value comes back identical:
+
+```{r}
+write_csv(dimuon, "scratch/dimuon.csv")
+all.equal(dimuon, read_csv("scratch/dimuon.csv", col_types = "iidddidddi"))
+```
+
+That is the second time the lesson of @sec-entropy has paid off. **Write numbers with the precision you measured**, and plain text stores them exactly, compactly and forever.
+
+For archives, a gzip-compressed CSV file with a short text file beside it describing each column and its units is the most durable dataset there is. Nothing about it depends on R, on a package, or on any software that might disappear.
+
+## RDS: R's own format
+
+`saveRDS()` writes any single R object to a file, and `readRDS()` reads it back. Unlike CSV, RDS keeps everything: column types, factor levels, dates and time zones, attributes, and objects that are not tables at all, such as a fitted model, a list of results or a function.
+
+```{r}
+saveRDS(dimuon, "scratch/dimuon.rds")
+all.equal(readRDS("scratch/dimuon.rds"), dimuon)
+```
+
+(`identical()` would say `FALSE` here, for a technical reason worth knowing: readr attaches to each table a pointer to its record of parsing problems, and a pointer into memory cannot survive a trip through a file. `all.equal()` compares what matters, the data and its types.)
+
+By default RDS files are compressed with gzip, and the `compress` argument selects another method: `"bzip2"`, `"xz"`, or, since R 4.5 on builds that support it, `"zstd"`. The choice is the one Part II prepared you for:
+
+```{r}
+time_rds <- function(compress) {
+  path <- tempfile(fileext = ".rds")
+  write_s <- system.time(saveRDS(dimuon, path, compress = compress))[["elapsed"]]
+  read_s <- system.time(readRDS(path))[["elapsed"]]
+  tibble(
+    compress = as.character(compress),
+    megabytes = file.size(path) / 1e6,
+    write_s = write_s,
+    read_s = read_s
+  )
+}
+
+list(FALSE, "gzip", "bzip2", "xz", "zstd") |>
+  map(time_rds) |>
+  list_rbind()
+```
+
+For data you save and reload often, zstd is the natural choice: the fastest of the compressed options to write, fast to read, and smaller than gzip. bzip2 and xz make files about a quarter smaller again, and xz pays for it with by far the slowest writes, which is a good trade only for a file you will write once and keep.
+
+The catch is in the format's name: it is R's. Only R reads RDS files, apart from a few third-party libraries in other languages that read some of them. And R's own documentation is candid about the longer term. The help page for `serialize()`, the function underneath `saveRDS()`, warns that the format may change in future versions of R, and says that it "should not be used for long-term storage of R objects". In practice R has been careful: the current format, version 3, has been the default since R 3.6.0, and R still reads version 2 files from the early 2000s. But careful is not guaranteed.
+
+So use RDS for what only RDS can do: saving R objects between steps of an analysis, caching an expensive result, or storing a fitted model. For a table you want to keep, or to share with anyone who might not use R, use CSV or Parquet.
+
+::: {.callout-tip title="What about save() and load()?"}
+`save()` writes several named objects to one `.RData` file, and `load()` puts them back into your session under their old names, silently replacing any variables with the same names. That makes scripts harder to follow, because a variable can appear from nowhere. Prefer `saveRDS()` and `readRDS()`, where you choose the name: `events <- readRDS("events.rds")`.
+:::
+
+## Choosing
+
+| Format | Readable by | Keeps types | Compression | Best for |
+|:--|:--|:--|:--|:--|
+| CSV, `.csv.gz` | Everything, forever | No; declare them with `col_types` | gzip, bzip2, xz by extension | Archives and sharing, at measured precision |
+| RDS | R | Every R type and object | gzip (default), bzip2, xz, zstd | Saving R objects between steps, fitted models |
+| Parquet | R, Python, Julia, DuckDB, Spark and more | Yes | Per column: Snappy, gzip, zstd and others | Analysis and sharing of tables of any size |
+
+The last row is the subject of the next chapter.
+
+## Summary
+
+CSV is the most durable format there is: plain text, readable by anything, and exact for numbers written at their measured precision, though readers must be told the column types. readr writes enough digits to round-trip a double, while its fast parser can be off by one unit in the last place for full-precision values. RDS stores any R object exactly, with a choice of gzip, bzip2, xz or zstd compression, but only R reads it, and R's own documentation advises against relying on it for long-term storage. Use CSV for archives, RDS for R objects between steps, and Parquet, next, for everything in between.
+
+## Exercises
+
+1.  Read the star catalog with `read_csv()` and look at the column specification it guesses with `spec()`. Write a compact `col_types` string that makes `source_id` an integer and everything else a double.
+2.  Write `random_doubles` with base R's `write.csv()` and read it back with `read.csv()`. What fraction of the values survive exactly? Look at the file to see why.
+3.  Round `random_doubles$x` to 6 significant digits with `signif()`, then repeat the readr round trip. What fraction survives now?
+4.  Fit a straight line to the magnetometer's `bx_nt` against time with `lm()` and save the fitted model with `saveRDS()`. Read it back and use `predict()` on it. Why would this be awkward with CSV?
+5.  Compare the size of the dimuon table saved with `saveRDS(compress = "xz")` with the gzipped CSV in `data/`. Which is smaller, and why might that be?

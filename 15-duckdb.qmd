@@ -1,0 +1,190 @@
+# DuckDB: a database without the database {#sec-duckdb}
+
+```{r}
+#| include: false
+source("_common.R")
+```
+
+## Introduction
+
+To most physicists, "database" means a server: something an administrator installs, that needs accounts and passwords, and that you query in SQL from far away. DuckDB is none of those things. Mark Raasveldt and Hannes Mühleisen began it in 2018 at CWI, the Dutch national research institute for mathematics and computer science, and released the first version in 2019 [@raasveldt2019]. It is an analytical database that runs *inside* your R session, like a package: no server, no setup, no accounts. It can query Parquet and CSV files where they lie, sort and join tables much larger than memory by spilling to disk, and keep data in a single compressed database file if you want one.
+
+You will not have to write SQL. The duckdb package [@duckdb-r] connects R to DuckDB, and the dbplyr package [@dbplyr] translates dplyr pipelines into SQL for you; *R for Data Science* covers the same machinery in its chapter on databases [@wickham2023r4ds]. The verbs stay the same, again.
+
+### Prerequisites
+
+```{r}
+library(tidyverse)
+library(duckdb)
+library(arrow)
+```
+
+DBI, the standard R interface to databases on which duckdb is built, is loaded along with it. This chapter makes its own copy of the dimuon events as a Parquet dataset partitioned by run:
+
+```{r}
+dimuon <- read_csv("data/dimuon.csv.gz", col_types = "iidddidddi")
+
+unlink("scratch/duck", recursive = TRUE)
+dimuon |>
+  group_by(run) |>
+  write_dataset("scratch/duck/dimuon")
+```
+
+## Connecting
+
+`dbConnect(duckdb())` starts a DuckDB database in memory, inside your R session. It costs almost nothing, and it disappears when you disconnect:
+
+```{r}
+con <- dbConnect(duckdb())
+```
+
+(The first time, DuckDB may print a note about where it keeps optional extensions. It is harmless.)
+
+## Querying files where they lie
+
+DuckDB reads Parquet directly. duckdb's `tbl_function()` turns any of DuckDB's table functions into a dplyr table, and the `read_parquet()` function accepts a glob pattern that matches many files at once; `hive_partitioning = true` tells it to recover the `run` column from the folder names, as arrow did in @sec-arrow:
+
+```{r}
+events <- tbl_function(
+  con,
+  "read_parquet('scratch/duck/dimuon/**/*.parquet', hive_partitioning = true)"
+)
+events
+```
+
+`events` is a *lazy* table, like an arrow query: the `??` in the header means DuckDB has not yet counted the rows, because nothing has run. For a single file, `tbl_file(con, "path/to/file.parquet")` is a shortcut.
+
+## dplyr becomes SQL
+
+Here is the Z-boson count per run from earlier chapters, written exactly as for a data frame:
+
+```{r}
+z_per_run <- events |>
+  filter(mu1_charge != mu2_charge) |>
+  mutate(
+    mass_gev = sqrt(
+      2 * mu1_pt * mu2_pt * (cosh(mu1_eta - mu2_eta) - cos(mu1_phi - mu2_phi))
+    )
+  ) |>
+  filter(mass_gev > 80, mass_gev < 100) |>
+  count(run) |>
+  arrange(run)
+```
+
+`show_query()` shows the SQL that dbplyr wrote:
+
+```{r}
+show_query(z_per_run)
+```
+
+Every verb has become a clause: `filter()` a `WHERE`, `mutate()` a computed column, `count()` a `GROUP BY`, `arrange()` an `ORDER BY`. Look at what happened to `cosh()`: standard SQL has no hyperbolic cosine, so dbplyr wrote it out as (*e*<sup>*x*</sup> + *e*<sup>−*x*</sup>)/2. You can read the SQL to check what will run, or learn SQL from it if you ever need to, but you never have to write it. `collect()` runs the query and returns a tibble:
+
+```{r}
+collect(z_per_run)
+```
+
+## What DuckDB adds
+
+DuckDB earns its place in this book by doing the things arrow cannot. The first is **window functions**: calculations that look at other rows in the same group without collapsing them, like ranks, running sums and lags. Here is the event with the hardest leading muon in each run. In @sec-arrow a ranking like this stopped with an error; here it runs:
+
+```{r}
+events |>
+  group_by(run) |>
+  slice_max(mu1_pt, n = 1) |>
+  ungroup() |>
+  select(run, event, mu1_pt) |>
+  arrange(run) |>
+  collect()
+```
+
+A grouped `mutate()` that uses a summary is another window function. This computes each run's share of the events without collapsing the table first:
+
+```{r}
+events |>
+  count(run) |>
+  mutate(fraction = n / sum(n, na.rm = TRUE)) |>
+  arrange(run) |>
+  collect()
+```
+
+The second is **joins** on data of any size. Real analyses attach information from other tables: calibrations, run conditions, detector maps. Suppose each run has its own small correction to the momentum scale, measured elsewhere. `copy_to()` puts the small table into the database, and an ordinary `left_join()` attaches it:
+
+```{r}
+calibration <- tibble(
+  run = 2301:2308,
+  pt_scale = c(1.0012, 0.9991, 1.0004, 1.0021, 0.9987, 1.0000, 1.0009, 0.9995)
+)
+calibration_db <- copy_to(con, calibration, "calibration", overwrite = TRUE)
+
+events |>
+  left_join(calibration_db, join_by(run)) |>
+  mutate(mu1_pt_corrected = mu1_pt * pt_scale) |>
+  select(run, event, mu1_pt, pt_scale, mu1_pt_corrected) |>
+  head(5) |>
+  collect()
+```
+
+The third is size. DuckDB sorts, joins and aggregates tables much larger than memory by writing intermediate results to temporary files when it has to, so a query that would crash R simply runs more slowly.
+
+## From arrow to DuckDB and back
+
+arrow and DuckDB both speak Arrow's columnar format, so they can hand data to each other without copying it. `to_duckdb()` turns an arrow dataset or query into a DuckDB table, which lets you start in arrow and switch to DuckDB when you need a window function:
+
+```{r}
+open_dataset("scratch/duck/dimuon") |>
+  filter(mu1_charge != mu2_charge) |>
+  to_duckdb(con = con) |>
+  group_by(run) |>
+  mutate(rank = min_rank(desc(mu1_pt))) |>
+  filter(rank == 1) |>
+  select(run, event, mu1_pt) |>
+  arrange(run) |>
+  collect()
+```
+
+`to_arrow()` goes the other way, streaming a DuckDB result into arrow, which can then write it as a Parquet dataset with `write_dataset()` without ever bringing it into R.
+
+## A database file
+
+An in-memory database vanishes when you disconnect. Give `dbConnect()` a file name and the database is kept on disk, compressed, ready to reopen. `dbWriteTable()` copies a data frame into it:
+
+```{r}
+physics <- dbConnect(duckdb(), dbdir = "scratch/duck/physics.duckdb")
+dbWriteTable(physics, "dimuon", dimuon)
+dbListTables(physics)
+dbDisconnect(physics)
+
+file.size("scratch/duck/physics.duckdb") / 1e6
+```
+
+A later session reconnects to the same file and picks up where the last one left off; `read_only = TRUE` protects the data from accidental changes:
+
+```{r}
+physics <- dbConnect(duckdb(), dbdir = "scratch/duck/physics.duckdb", read_only = TRUE)
+tbl(physics, "dimuon") |>
+  count() |>
+  collect()
+dbDisconnect(physics)
+```
+
+A DuckDB file is a fine working copy for an analysis. For archives and for sharing, keep the data in Parquet as well: far more tools read Parquet, and its specification does not depend on any one program.
+
+```{r}
+dbDisconnect(con)
+```
+
+## arrow or DuckDB?
+
+Both run dplyr pipelines on data bigger than memory, and both read Parquet. A reasonable rule: start with arrow, whose datasets are the simplest way to read and write collections of Parquet files, and switch to DuckDB, with `to_duckdb()` if you like, when you need window functions, large joins or sorts, or a persistent database. Neither requires you to learn a new language, and you can move between them in the middle of a pipeline.
+
+## Summary
+
+DuckDB is an analytical database that runs inside R, with no server and no setup. Through duckdb and dbplyr, dplyr pipelines become SQL queries, which `show_query()` reveals and `collect()` runs. You queried a partitioned Parquet dataset in place with `tbl_function()`, used window functions and a join that arrow cannot do, handed data from arrow to DuckDB with `to_duckdb()`, and kept a table in a compressed database file. For archives, Parquet stays the format of record.
+
+## Exercises
+
+1.  Use `show_query()` on a pipeline that uses `if_else()` and `case_when()` to classify each muon pair as barrel, endcap or mixed. What SQL does each become?
+2.  For each run, compute the mean and standard deviation of the invariant mass of pairs between 85 and 97 GeV in DuckDB. Compare with the same calculation done in R after `collect()`.
+3.  Use `window_order()` and `cumsum()` inside a grouped `mutate()` to compute, for each run, the running number of Z candidates as the event number increases. Plot it for two runs.
+4.  Join the calibration table and recompute the Z-peak position per run using the corrected momenta of both muons. By how much does each run's peak move?
+5.  Load the star catalog into a DuckDB database file with `dbWriteTable()` and compare the file size with the gzipped CSV and with a Parquet file written with zstd.
